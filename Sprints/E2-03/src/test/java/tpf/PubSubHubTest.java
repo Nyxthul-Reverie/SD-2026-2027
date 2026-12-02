@@ -114,6 +114,7 @@ class PubSubHubTest {
                 assertNotNull(pub);
                 assertEquals("r1", pub.id());
                 assertEquals("HB;r1;0;10", pub.mensagem());
+                assertEquals(relogio.get(), pub.recebidaEm());
                 r1.enviar("SUB;tpf-r-r2");
                 r1.esperarFecho();
                 r2.enviar("PUB;tpf-r-r1;STORE");

@@ -19,6 +19,7 @@ import java.security.Signature;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -308,29 +309,35 @@ public final class ReplicaService implements AutoCloseable {
             Path bin = pasta.resolve(chunk + ".bin");
             Path hdr = pasta.resolve(chunk + ".hdr");
             boolean guardado = Files.isRegularFile(bin);
-            if (guardado && Files.isRegularFile(hdr)) {
-                if (!Wire.hash(Files.readAllBytes(bin)).equals(chunk)) {
-                    throw new IOException("O chunk local está corrompido.");
-                }
-                publicar("ACK;" + id + ";" + chunk + ";" + chunk);
-                return;
-            }
-            byte[] bytes = Base64.getDecoder().decode(campos[3]);
+            var base64 = Base64.getDecoder();
+            byte[] bytes = base64.decode(campos[3]);
             if (!guardado && bytes.length > quota - usados) {
                 evento("QUOTA " + chunk);
                 return;
             }
-            if (!Wire.hash(bytes).equals(chunk) || (guardado && !Wire.hash(Files.readAllBytes(bin)).equals(chunk))) {
-                throw new IllegalArgumentException("SHA-256 incorreto.");
+            String hash = Wire.hash(bytes);
+            if (!hash.equals(chunk)) {
+                throw new IllegalArgumentException("SHA-256 incorreto no STORE.");
             }
-            // O .bin é publicado por último e só depois se confirma a escrita.
-            ArquivosAtomicos.publicar(hdr, Base64.getDecoder().decode(campos[2]));
-            if (!guardado) {
-                ArquivosAtomicos.publicar(bin, bytes);
-                usados += bytes.length;
+            byte[] cabecalho = base64.decode(campos[2]);
+            if (guardado && !Wire.hash(Files.readAllBytes(bin)).equals(chunk)) {
+                throw new IOException("O chunk local está corrompido.");
             }
-            evento("STORE " + chunk);
-            publicar("ACK;" + id + ";" + chunk + ";" + chunk);
+            if (guardado && Files.isRegularFile(hdr)) {
+                // Um reenvio só é idempotente quando corresponde à cópia que já existe.
+                if (!Arrays.equals(cabecalho, Files.readAllBytes(hdr))) {
+                    throw new IOException("Cabeçalho diferente da cópia local.");
+                }
+            } else {
+                ArquivosAtomicos.publicar(hdr, cabecalho);
+                if (!guardado) {
+                    // O .bin é publicado por último e só depois se confirma a escrita.
+                    ArquivosAtomicos.publicar(bin, bytes);
+                    usados += bytes.length;
+                }
+                evento("STORE " + chunk);
+            }
+            publicar("ACK;" + id + ";" + chunk + ";" + hash);
         }
 
         private void publicar(String texto) {

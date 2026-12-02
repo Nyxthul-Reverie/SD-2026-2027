@@ -4,9 +4,74 @@ O líder recebe registos no Discord, produz chunks cifrados no disco local e
 envia-os às réplicas voluntárias pelo hub Pub/Sub WebSocket. O catálogo regista
 as cópias confirmadas. A réplica é uma aplicação Java autónoma.
 
+## Demonstração no Windows
+
+No VS Code, abre um terminal PowerShell na pasta `SD-2026-2027/Sprints/E2-03`.
+Com os JARs já compilados, basta correr este comando.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\correr-e2-03.ps1
+```
+
+O script abre uma janela por processo e reaproveita as janelas do mesmo
+projeto que encontrar. Usa sempre **SDT PROJETO FINAL → #arquivo** no Discord
+e seleciona os comandos do **ArquivoBot**.
+
+O guião já arranca o ArquivoBot com selagem em **2 segundos**, usando o
+equivalente a este comando no terminal do líder.
+
+```powershell
+java "-Dtpf.selagem=2000" -jar .\target\tpf-lider-1.0-SNAPSHOT.jar
+```
+
+Para alterar o tempo ao arrancar um novo líder, passa, por exemplo,
+`-SelagemMs 5000` ao guião. Se o ArquivoBot já estiver a correr a partir
+deste projeto, o guião mostra e mantém o tempo de selagem desse processo.
+Se o porto 8765 estiver ocupado por um ArquivoBot de outra pasta,
+termina-o no respetivo terminal antes de voltar a correr a demonstração.
+
+1. Na janela do líder, introduz o token existente do ArquivoBot no pedido
+   mascarado `DISCORD_TOKEN` e o ID do servidor em `DISCORD_GUILD_ID`, se
+   forem pedidos. Com o Modo de programador ativo no Discord, o ID está
+   em **Copiar ID do servidor** no menu do servidor. Quando vires
+   `Bot Online`, executa `/estado` em `#arquivo`. Com a resposta do bot,
+   carrega em Enter no terminal que está a guiar a demonstração.
+2. O script abre `r1`, `r2` e `r3` pela ordem indicada. Se uma janela
+   pedir um token, executa `/replica-token` em `#arquivo` com o papel
+   `admin-arquivo`. Gera um token novo para cada réplica que o pedir. Cola-o
+   apenas no pedido mascarado dessa réplica e volta ao terminal principal
+   para carregar em Enter. Uma réplica já registada arranca com as chaves
+   locais quando correspondem ao registo do líder.
+3. Executa `/estado` e espera pela indicação `VIVA` para as três réplicas.
+   Carrega em Enter no terminal principal e executa **uma vez**
+   `/registar texto:Demo E2-03` no Discord. Introduz no terminal apenas o
+   número do LSN que o ArquivoBot devolveu.
+4. O script mostra os eventos desse `chunkId`. Confirma `SELADO`, o envio
+   de `STORE` e os três `ACK`. Com os valores por omissão, dois ACK já
+   permitem `DURAVEL` e o terceiro completa a replicação. A linha final
+   de `dados-lider/catalogo.txt` deve conter o mesmo ID, as três réplicas
+   e `DURAVEL`. A ordem dos ACK pode variar.
+
+Os processos ficam abertos ao terminar o guião. Para voltar a observar
+um registo, substitui `42` pelo LSN real.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\correr-e2-03.ps1 -LSN 42
+```
+
+Se uma janela de processo terminar com erro e ficar aberta no prompt,
+fecha apenas essa janela antes de repetir o guião. Para um arranque manual,
+abre `E2-03` como pasta do VS Code e usa **Tasks: Run Task** por esta ordem.
+
+1. `E2-03: 1 - Lider`
+2. `E2-03: 2 - Eventos do lider`
+3. `E2-03: 3 - Replica r1`
+4. `E2-03: 4 - Replica r2`
+5. `E2-03: 5 - Replica r3`
+
 ## Compilar e arrancar
 
-Usa Java 17+ e Maven a partir de `Sprints/E2-PROJETO`. No líder, configura
+Usa Java 17+ e Maven a partir de `Sprints/E2-03` no repositório. No líder, configura
 `DISCORD_TOKEN` e `DISCORD_GUILD_ID` nas variáveis de ambiente ou num ficheiro
 `.env` local. No servidor de teste, convida o bot, ativa o intent **Message
 Content** e cria o canal `#arquivo` e o papel `admin-arquivo`.
@@ -30,7 +95,7 @@ pasta e conserva a `master.key`. Podes ajustar a selagem com
 
 Para iniciar N réplicas, um administrador executa `/replica-token` N vezes e
 entrega cada token em privado. Abre um terminal por réplica na pasta
-`Sprints/E2-PROJETO`. Usa um identificador único, com até 64 letras ASCII,
+`Sprints/E2-03`. Usa um identificador único, com até 64 letras ASCII,
 algarismos, hífen ou underscore, e indica a quota em bytes.
 
 ```powershell
@@ -123,9 +188,10 @@ evitar overflow. Em caso de empate usa o identificador da réplica.
 
 A quota e a reserva contam os bytes do `.bin`, conforme o cálculo de
 `usados` do enunciado. A réplica verifica o hash, grava o `.hdr`, publica
-o `.bin` e confirma. Cada publicação usa um ficheiro temporário na
-mesma pasta e `ATOMIC_MOVE`. A presença dos dois ficheiros e o hash do
-`.bin` permitem confirmar um `STORE` repetido sem voltar a escrever.
+o `.bin` e confirma. Cada publicação usa um ficheiro temporário na mesma
+pasta e `ATOMIC_MOVE`. Num `STORE` repetido, a réplica verifica o hash dos
+bytes recebidos, o hash do `.bin` local e a igualdade do cabeçalho antes
+do ACK. A confirmação de uma cópia igual dispensa reescrita.
 
 Por cada chunk, o catálogo tem uma linha `chunkId;lsnDe;lsnAte;tamanho;replicas;estado`.
 `replicas` lista identificadores distintos separados por vírgulas. O chunk
@@ -186,6 +252,8 @@ opções nos processos que os consomem.
 - O executor de `EscritaReplicada` processa chunks, HB, inventários, ACK,
   revogações, transições e timeouts em sequência. Uma publicação já em fila
   é descartada se a chave que a autenticou entretanto foi revogada.
+  O instante do heartbeat é registado no hub à chegada, pelo que uma espera
+  na fila não prolonga o prazo de deteção de falha.
 - O monitor de `ReplicaRegistry` protege espaço usado e reservado e cada
   `HeartbeatMonitor`. Escolha e reserva são indivisíveis. O monitor de
   `Catalog` protege o mapa e a escrita atómica. As vistas devolvidas
@@ -240,26 +308,29 @@ mvn "-Dtest=CatalogTest" "-Dtpf.wMin=3" test
 
 Os testes usam WebSocket em loopback, chaves e tokens temporários e uma
 pasta JUnit por cenário. As falhas intencionais são enviadas por clientes
-de teste. A suite principal usa os parâmetros por omissão.
+de teste. A suite principal usa os parâmetros por omissão. As interações
+JDA são entregues localmente a `LeaderBot`, com o transporte Discord
+simulado. As réplicas, as ligações WebSocket, o catálogo e a escrita em
+disco usados nesses testes são reais.
 
 | Objetivo da issue #22 | Implementação e verificação |
 | --- | --- |
 | 1 · Parâmetros | `Wire`, valores documentados, suite com os valores por omissão e ensaios do catálogo com `R` e `W_MIN` alterados. |
 | 2 · Registo e autenticação | `PubSubHubTest` executa o desafio-resposta Ed25519 e verifica o consumo do token. |
 | 3 · Hub | `PubSubHubTest` verifica ordem, encaminhamento, identidade e isolamento de tópicos. |
-| 4 · Réplica | `EscritaReplicadaTest` executa o serviço real, exercita disco, inventário, quota, hash, ACK e backoff. |
+| 4 · Réplica | `EscritaReplicadaTest` exercita disco, inventário, quota, hash, ACK, backoff, rejeição de reenvios divergentes e falha de publicação atómica. |
 | 5 · Registo de réplicas e HB | `ColocacaoTest` verifica limites de tempo e reservas. O ensaio de rajada verifica também a ausência e retoma de HB reais. |
 | 6 · Colocação | `ColocacaoTest` verifica determinismo, margem, exclusões e distribuição. |
 | 7 · Escrita e catálogo | `CatalogTest` e os ensaios de rajada, migração do E2-02 e nova ronda validam o caminho a partir da selagem. |
-| 8 · Discord | `LeaderBot` chama os serviços testados. Os passos que exigem a interface Discord estão abaixo. |
+| 8 · Discord | O teste de rajada entrega `/replica-token`, `/estado`, `/rajada` e `/replica-remover` ao `LeaderBot` por eventos JDA simulados. A confirmação no servidor de teste continua pendente. |
 | 9 · Concorrência | Testes de reserva concorrente e de disputa pelo token. A secção Concorrência identifica as restantes fronteiras de sincronização. |
 
 | Experiência da issue #22 | Evidência reproduzível |
 | --- | --- |
-| 1 · Três inscrições, token repetido/expirado e prova com chave errada | `rajadaCifradaDurabilidadeSubreplicacaoEReinicio` e `PubSubHubTest`, que também verifica expiração entre OLA e PROVA, corrida pelo mesmo token, replay e ACL dos tópicos. |
-| 2 · VIVA → SUSPEITA → MORTA → VIVA e inventário | `rajadaCifradaDurabilidadeSubreplicacaoEReinicio` e `ColocacaoTest`. |
+| 1 · Três inscrições, token repetido/expirado e prova com chave errada | A rajada inscreve três réplicas com tokens gerados por eventos `/replica-token`. `PubSubHubTest` verifica também expiração entre OLA e PROVA, corrida pelo mesmo token, replay e ACL dos tópicos. |
+| 2 · VIVA → SUSPEITA → MORTA → VIVA e inventário | A rajada consulta `/estado` localmente nas quatro fases e verifica o inventário depois da religação. `ColocacaoTest` testa os limiares de tempo. |
 | 3 · Desligar o líder e observar backoff | `backoffExponencialERepostoAposReligacao`. Foram observados 1000, 2000 e 4000 ms, com regresso a 1000 ms após religação. |
-| 4 · Rajada de 50, três cópias e SHA-256 | `rajadaCifradaDurabilidadeSubreplicacaoEReinicio` passa os mesmos 50 registos sintéticos pelo arquivo que o comando usa, confirma 3/3 e compara os hashes e ficheiros. |
+| 4 · Rajada de 50, três cópias e SHA-256 | `rajadaCifradaDurabilidadeSubreplicacaoEReinicio` entrega o evento `/rajada n:50 intervalo-ms:0` ao bot, confirma 3/3 e compara os hashes e ficheiros. |
 | 5 · Distribuição para α = 0, 1 e 2 | `medePrimeiraEscolhaSemAlterarVagas`. Resultados abaixo. |
 | 6 · Duas e uma réplicas | `rajadaCifradaDurabilidadeSubreplicacaoEReinicio` verifica `DURAVEL` com 2/3 e `SELADO` com 1/3. |
 | 7 · Exclusão por espaço e recusa de STORE sem quota | `ColocacaoTest` verifica o filtro e `storeValidaQuotaHashFicheirosEAckIdempotente` verifica `QUOTA`. |
@@ -281,12 +352,12 @@ Primeira escolha entre 10 000 chunks, com espaço livre constante.
 | 1 · Token válido, único, com expiração e prova válida | `PubSubHubTest`. |
 | 2 · Religação por OLA e proteção contra provas repetidas ou de outra identidade | `PubSubHubTest` e ensaio de backoff. |
 | 3 · Ordem e permissões dos tópicos | `PubSubHubTest`. |
-| 4 · Papel `admin-arquivo` e token efémero | Verificado no código JDA. Ensaio no servidor Discord pendente. |
-| 5 · Estados, visibilidade e backoff | Testes WebSocket e consulta ao mesmo estado usado por `/estado`. Apresentação na interface Discord pendente. |
+| 4 · Papel `admin-arquivo` e token efémero | As interações locais verificam que a resposta do bot é efémera e que um membro sem o papel é recusado. Falta confirmar a visibilidade no cliente Discord. |
+| 5 · Estados, visibilidade e backoff | Testes WebSocket, consulta de `/estado` por eventos JDA locais e leitura de `eventos-<id>.txt`. |
 | 6 · Reserva concorrente e capacidade após o ACK | `escolhaEReservaSaoAtomicasAntesEDepoisDoAck`. |
 | 7 · Colocação determinística e distribuição | `ColocacaoTest` e tabela acima. |
 | 8 · R cópias, limiar e subreplicação | Teste de rajada, `CatalogTest` com R=5 e com W_MIN=3. |
-| 9 · ACK após gravação e rejeição por hash ou identidade | Testes de STORE e de ACK inválido. |
+| 9 · ACK após gravação e rejeição por hash ou identidade | Testes de STORE e de ACK inválido. Uma falha no `ATOMIC_MOVE` do binário deixa apenas o cabeçalho regular e a réplica só envia ACK após uma nova escrita bem-sucedida. |
 | 10 · Catálogo atómico, persistente e coerente com os ficheiros | Escrita temporária seguida de `ATOMIC_MOVE`, teste de rajada com reinício e `CatalogTest`. |
 | 11 · Réplicas recebem o chunk cifrado e cabeçalho | Teste de rajada verifica os tipos de ficheiros e os bytes das três cópias. |
 | 12 · Documentação de protocolo, arranque, concorrência e reflexão | Secções deste README. |

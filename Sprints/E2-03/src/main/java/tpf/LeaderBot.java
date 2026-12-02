@@ -31,7 +31,7 @@ public class LeaderBot extends ListenerAdapter {
     private final ScheduledExecutorService tarefas;
     private final EscritaReplicada replicacao;
 
-    private LeaderBot(ArquivoLocal arquivo, ScheduledExecutorService tarefas, EscritaReplicada replicacao) {
+    LeaderBot(ArquivoLocal arquivo, ScheduledExecutorService tarefas, EscritaReplicada replicacao) {
         this.arquivo = arquivo;
         this.tarefas = tarefas;
         this.replicacao = replicacao;

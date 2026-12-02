@@ -42,7 +42,7 @@ public final class PubSubHub extends WebSocketServer {
         PublicKey chave;
     }
 
-    record Publicacao(String id, String mensagem, PublicKey chave) {
+    record Publicacao(String id, String mensagem, PublicKey chave, long recebidaEm) {
     }
 
     private final Map<WebSocket, Sessao> sessoes = new HashMap<>();
@@ -269,7 +269,7 @@ public final class PubSubHub extends WebSocketServer {
                 && (campos[1].equals(Wire.TOPICO_CONTROLO) || campos[1].equals(Wire.topicoReplica(sessao.id)))) {
             subscricoes.computeIfAbsent(campos[1], t -> new HashSet<>()).add(ligacao);
         } else if (campos.length == 3 && campos[0].equals("PUB") && campos[1].equals(Wire.TOPICO_LIDER)) {
-            receber.accept(new Publicacao(sessao.id, campos[2], sessao.chave));
+            receber.accept(new Publicacao(sessao.id, campos[2], sessao.chave, agora.getAsLong()));
         } else {
             throw new IllegalArgumentException();
         }

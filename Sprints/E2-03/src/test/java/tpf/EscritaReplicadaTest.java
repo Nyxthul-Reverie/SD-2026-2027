@@ -1,5 +1,6 @@
 package tpf;
 
+import net.dv8tion.jda.api.interactions.commands.OptionType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -43,15 +44,22 @@ class EscritaReplicadaTest {
         try (var lider = new EscritaReplicada(dados, LOCAL)) {
             lider.iniciar();
             var arquivo = new ArquivoLocal(dados, selagem, lider::selado);
+            var bot = new LeaderBot(arquivo, selagem, lider);
             URI url = url(lider.porto());
-            try (var r1 = novaReplica(url, "r1", QUOTA, lider.gerarToken());
-                 var r2 = novaReplica(url, "r2", QUOTA, lider.gerarToken());
-                 var r3 = novaReplica(url, "r3", QUOTA, lider.gerarToken())) {
+            var semToken = new InteracaoTeste(bot, "replica-token", false).resposta();
+            assertTrue(semToken.efemera());
+            assertTrue(semToken.texto().startsWith("Sem permissão"));
+            try (var r1 = novaReplica(url, "r1", QUOTA, tokenDiscord(bot));
+                 var r2 = novaReplica(url, "r2", QUOTA, tokenDiscord(bot));
+                 var r3 = novaReplica(url, "r3", QUOTA, tokenDiscord(bot))) {
                 aguardar(() -> estado(lider, "r1", "VIVA") && estado(lider, "r2", "VIVA")
                         && estado(lider, "r3", "VIVA"), 5_000, "três réplicas vivas");
-                for (int i = 1; i <= 50; i++) {
-                    assertEquals(i, arquivo.registar(1, 1, "rajada " + i + "/50 " + TEXTO));
-                }
+                assertTrue(estadoDiscord(bot).contains("r3 · VIVA · 0/" + QUOTA + " bytes · 0 chunks"));
+                var rajada = new InteracaoTeste(bot, "rajada", true,
+                        InteracaoTeste.opcao("n", OptionType.INTEGER, 50),
+                        InteracaoTeste.opcao("intervalo-ms", OptionType.INTEGER, 0)).resposta();
+                assertTrue(rajada.efemera());
+                assertTrue(rajada.texto().startsWith("Rajada aceite"));
                 aguardar(() -> totais(lider, 0, 1, 0), Wire.SELAGEM_MS + 5000, "rajada com três cópias");
                 var primeira = new Catalog(dados).entradas().get(0);
                 id = primeira.chunkId();
@@ -78,13 +86,23 @@ class EscritaReplicadaTest {
 
                 r3.close();
                 aguardar(() -> estado(lider, "r3", "SUSPEITA"), Wire.SUSPEITA_MS + 2500, "r3 SUSPEITA");
+                assertTrue(estadoDiscord(bot).contains("r3 · SUSPEITA"));
                 aguardar(() -> estado(lider, "r3", "MORTA"), Wire.MORTA_MS + 1500, "r3 MORTA");
+                assertTrue(estadoDiscord(bot).contains("r3 · MORTA"));
                 assertEquals(51, arquivo.registar(1, 1, "duas réplicas"));
                 aguardar(() -> totais(lider, 0, 2, 1), Wire.SELAGEM_MS + 5000, "2/3 DURAVEL");
                 assertEquals(Set.of("r1", "r2"), new Catalog(dados).entradas().get(1).replicas());
 
-                assertTrue(lider.remover("r2").get(3, TimeUnit.SECONDS));
-                assertFalse(lider.remover("r2").get(3, TimeUnit.SECONDS));
+                var idR2 = InteracaoTeste.opcao("id", OptionType.STRING, "r2");
+                var negada = new InteracaoTeste(bot, "replica-remover", false, idR2).resposta();
+                assertTrue(negada.texto().startsWith("Sem permissão"));
+                assertTrue(estadoDiscord(bot).contains("r2 · VIVA"));
+                var remover = new InteracaoTeste(bot, "replica-remover", true, idR2);
+                assertTrue(remover.resposta().efemera());
+                assertEquals("Réplica removida: r2", remover.edicao());
+                assertFalse(estadoDiscord(bot).contains("r2 ·"));
+                assertEquals("Réplica desconhecida: r2",
+                        new InteracaoTeste(bot, "replica-remover", true, idR2).edicao());
                 assertEquals(52, arquivo.registar(1, 1, "uma réplica"));
                 aguardar(() -> totais(lider, 1, 2, 2)
                                 && lider.estado().join().stream()
@@ -99,6 +117,7 @@ class EscritaReplicadaTest {
                 try (var retomada = novaReplica(url, "r3", QUOTA, null)) {
                     aguardar(() -> estado(lider, "r3", "VIVA")
                             && evento(dados, "INVENTARIO r3 1"), 6000, "r3 regressa com inventário");
+                    assertTrue(estadoDiscord(bot).contains("r3 · VIVA"));
                 }
             }
         } finally {
@@ -117,6 +136,19 @@ class EscritaReplicadaTest {
                 novasSelagens.shutdownNow();
             }
         }
+    }
+
+    private static String tokenDiscord(LeaderBot bot) throws Exception {
+        var resposta = new InteracaoTeste(bot, "replica-token", true).resposta();
+        assertTrue(resposta.efemera());
+        assertTrue(resposta.texto().startsWith("Token de utilização única"));
+        String token = resposta.texto().split("`", -1)[1];
+        assertEquals(32, Base64.getDecoder().decode(token).length);
+        return token;
+    }
+
+    private static String estadoDiscord(LeaderBot bot) throws Exception {
+        return new InteracaoTeste(bot, "estado", false).edicao();
     }
 
     @Test
@@ -229,9 +261,17 @@ class EscritaReplicadaTest {
                 aguardar(() -> logReplica("r1").contains("QUOTA " + grandeId), 5000, "quota insuficiente");
                 assertFalse(Files.exists(pastaReplica.resolve(grandeId + ".bin")));
                 enviarStore(hub, chunk, cabecalho, new byte[]{1, 1, 1, 1});
-                aguardar(() -> logReplica("r1").contains("ERRO STORE"), 5000, "hash errado");
+                aguardar(() -> errosStore() == 1, 5000, "hash errado");
                 assertFalse(Files.exists(pastaReplica.resolve(chunk + ".bin")));
                 assertTrue(publicacoes.isEmpty());
+
+                // Um diretório no destino impede a publicação atómica do binário.
+                Path binBloqueado = Files.createDirectory(pastaReplica.resolve(chunk + ".bin"));
+                enviarStore(hub, chunk, cabecalho, bin);
+                aguardar(() -> errosStore() == 2, 5000, "publicação atómica do binário falhou");
+                assertTrue(Files.isRegularFile(pastaReplica.resolve(chunk + ".hdr")));
+                assertNull(publicacoes.poll(200, TimeUnit.MILLISECONDS));
+                Files.delete(binBloqueado);
 
                 enviarStore(hub, chunk, cabecalho, bin);
                 String esperado = "ACK;r1;" + chunk + ";" + chunk + ";true";
@@ -241,6 +281,12 @@ class EscritaReplicadaTest {
                 for (String ext : List.of(".bin", ".hdr")) {
                     Files.setLastModifiedTime(pastaReplica.resolve(chunk + ext), FileTime.fromMillis(1_000_000_000_000L));
                 }
+                enviarStore(hub, chunk, cabecalho, new byte[]{1, 1, 1, 1});
+                aguardar(() -> errosStore() == 3, 5000, "hash errado no reenvio");
+                enviarStore(hub, chunk, new byte[]{1, 3, 2}, bin);
+                aguardar(() -> errosStore() == 4, 5000, "cabeçalho divergente no reenvio");
+                assertNull(publicacoes.poll(200, TimeUnit.MILLISECONDS));
+
                 enviarStore(hub, chunk, cabecalho, bin);
                 assertEquals(esperado, publicacoes.poll(5, TimeUnit.SECONDS));
                 for (String ext : List.of(".bin", ".hdr")) {
@@ -345,6 +391,10 @@ class EscritaReplicadaTest {
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e);
         }
+    }
+
+    private long errosStore() {
+        return logReplica("r1").lines().filter(l -> l.contains(";ERRO STORE ")).count();
     }
 
     private long vezesLigado(String id) {

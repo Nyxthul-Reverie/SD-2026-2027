@@ -179,7 +179,8 @@ final class EscritaReplicada implements AutoCloseable {
             switch (campos[0]) {
                 case "HB" -> {
                     exigirOrigem(campos, 4, id);
-                    registry.onHeartbeat(id, Long.parseLong(campos[2]), Long.parseLong(campos[3]), agora());
+                    // O tempo de espera na fila não prolonga a validade do heartbeat.
+                    registry.onHeartbeat(id, Long.parseLong(campos[2]), Long.parseLong(campos[3]), pub.recebidaEm());
                 }
                 case "INVENTARIO" -> {
                     exigirOrigem(campos, 3, id);
