@@ -13,6 +13,6 @@ public record EntradaCatalogo(String chunkId, long lsnDe, long lsnAte, long tama
     }
 
     public boolean subreplicado() {
-        return replicas.size() < Wire.R;
+        return replicas.size() < Wire.r();
     }
 }

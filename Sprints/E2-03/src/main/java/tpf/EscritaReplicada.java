@@ -6,7 +6,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -23,15 +22,17 @@ final class EscritaReplicada implements AutoCloseable {
         final String chunkId;
         final long tamanho;
         final String store;
+        final String origem;
         final Set<String> tentadas = new HashSet<>();
         final Set<String> pendentes = new HashSet<>();
         int ronda;
         ScheduledFuture<?> timeout;
 
-        Escrita(ArquivoLocal.ChunkSelado chunk, String store) {
+        Escrita(ArquivoLocal.ChunkSelado chunk, String store, String origem) {
             chunkId = chunk.id();
             tamanho = chunk.tamanho();
             this.store = store;
+            this.origem = origem;
         }
     }
 
@@ -40,15 +41,23 @@ final class EscritaReplicada implements AutoCloseable {
     private final Catalog catalogo;
     private final ReplicaRegistry registry;
     private final PubSubHub hub;
-    private final Path selados;
+    final Path pasta;
+    final Path selados;
+    final RedeArquivo rede;
+    final boolean precisaRecuperar;
+    private Reconciler reconciler;
     private final Path eventos;
 
     EscritaReplicada(Path pasta, InetSocketAddress endereco) throws IOException, GeneralSecurityException {
+        this.pasta = pasta;
+        precisaRecuperar = Files.exists(pasta.resolve("master.key"))
+                && Files.notExists(pasta.resolve("catalogo.txt"));
         selados = pasta.resolve("selados");
         eventos = pasta.resolve("eventos-lider.txt");
         catalogo = new Catalog(pasta);
         registry = new ReplicaRegistry(this::evento);
         hub = new PubSubHub(endereco, pasta, pub -> fila.execute(() -> receber(pub)), this::evento);
+        rede = new RedeArquivo(hub, registry, catalogo, fila, this::evento, precisaRecuperar);
         hub.idsRegistados().forEach(registry::conhecer);
     }
 
@@ -57,6 +66,65 @@ final class EscritaReplicada implements AutoCloseable {
         long intervalo = Math.max(1, Math.min(Wire.PERIODO_HB_MS, Wire.SUSPEITA_MS) / 4);
         fila.scheduleWithFixedDelay(() -> registry.atualizarEstados(agora()), intervalo,
                 intervalo, TimeUnit.MILLISECONDS);
+    }
+
+    void iniciarManutencao(Recovery recovery) throws IOException {
+        reconciler = new Reconciler(this, recovery);
+        reconciler.iniciar();
+    }
+
+    Catalog catalogo() {
+        return catalogo;
+    }
+
+    <T> CompletableFuture<T> naFila(java.util.concurrent.Callable<T> trabalho) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return trabalho.call();
+            } catch (Exception e) {
+                throw new java.util.concurrent.CompletionException(e);
+            }
+        }, fila);
+    }
+
+    CompletableFuture<Integer> configurar(int r) {
+        return naFila(() -> {
+            int anterior = Wire.r();
+            Wire.configurarR(r);
+            try {
+                catalogo.substituirTudo(catalogo.entradas());
+            } catch (IOException e) {
+                Wire.configurarR(anterior);
+                throw e;
+            }
+            evento("CONFIG;" + r);
+            return r;
+        });
+    }
+
+    boolean emCurso(String chunk) {
+        return escritas.containsKey(chunk);
+    }
+
+    private boolean iniciarStore(EntradaCatalogo entrada, byte[] hdr, byte[] bin, String origem) {
+        if (emCurso(entrada.chunkId()) || !Wire.hash(bin).equals(entrada.chunkId())
+                || bin.length != entrada.tamanho()) {
+            return false;
+        }
+        var meta = new ArquivoLocal.ChunkSelado(entrada.chunkId(), entrada.lsnDe(),
+                entrada.lsnAte(), entrada.tamanho());
+        var escrita = new Escrita(meta, "STORE;" + entrada.chunkId() + ";" + Wire.base64(hdr)
+                + ";" + Wire.base64(bin), origem);
+        escritas.put(entrada.chunkId(), escrita);
+        ronda(escrita);
+        return true;
+    }
+
+    boolean reparar(EntradaCatalogo e, Sealed dados, String origem) {
+        EntradaCatalogo atual = catalogo.entrada(e.chunkId());
+        return atual != null && rede.copiasAtivas(atual) < Wire.r()
+                && iniciarStore(atual, dados.cabecalho().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                dados.cifrado(), origem);
     }
 
     int porto() {
@@ -87,12 +155,17 @@ final class EscritaReplicada implements AutoCloseable {
             hub.idsRegistados().forEach(registry::conhecer);
             List<EntradaCatalogo> entradas = catalogo.entradas();
             long duraveis = entradas.stream().filter(e -> e.estado() == EntradaCatalogo.Estado.DURAVEL).count();
-            long subreplicados = entradas.stream().filter(EntradaCatalogo::subreplicado).count();
+            long subreplicados = entradas.stream().filter(e -> rede.copiasAtivas(e) < Wire.r()).count();
+            long excesso = entradas.stream().filter(e -> rede.copiasAtivas(e) > Wire.r()).count();
             Map<String, Integer> porReplica = new HashMap<>();
             entradas.forEach(e -> e.replicas().forEach(id -> porReplica.merge(id, 1, Integer::sum)));
             var linhas = new ArrayList<String>();
             linhas.add("SELADO " + (entradas.size() - duraveis) + " · DURAVEL " + duraveis
-                    + " · SUBREPLICADO " + subreplicados);
+                    + " · SUBREPLICADO " + entradas.stream().filter(EntradaCatalogo::subreplicado).count());
+            linhas.add("R=" + Wire.r() + " · <R " + subreplicados + " · =R "
+                    + (entradas.size() - subreplicados - excesso) + " · >R " + excesso
+                    + " · manifesto v" + (reconciler == null ? 0 : reconciler.versao())
+                    + " · reparações " + escritas.values().stream().filter(e -> e.origem != null).count());
             for (var r : registry.estados()) {
                 linhas.add(r.id() + " · " + r.estado() + " · " + r.usados() + "/" + r.quota()
                         + " bytes · " + porReplica.getOrDefault(r.id(), 0) + " chunks");
@@ -113,17 +186,16 @@ final class EscritaReplicada implements AutoCloseable {
                 catalogo.adicionar(chunk.id(), chunk.lsnDe(), chunk.lsnAte(), chunk.tamanho());
                 return;
             }
-            var b64 = Base64.getEncoder();
             byte[] hdr = Files.readAllBytes(selados.resolve(chunk.id() + ".hdr"));
             byte[] bin = Files.readAllBytes(selados.resolve(chunk.id() + ".bin"));
             if (bin.length != chunk.tamanho() || !Wire.hash(bin).equals(chunk.id())) {
                 throw new IOException("Chunk local alterado.");
             }
             catalogo.adicionar(chunk.id(), chunk.lsnDe(), chunk.lsnAte(), chunk.tamanho());
-            var escrita = new Escrita(chunk, "STORE;" + chunk.id() + ";" + b64.encodeToString(hdr)
-                    + ";" + b64.encodeToString(bin));
-            escritas.put(chunk.id(), escrita);
-            ronda(escrita);
+            if (reconciler != null) {
+                reconciler.prepararDesafios(chunk.id(), bin);
+            }
+            iniciarStore(catalogo.entrada(chunk.id()), hdr, bin, null);
         } catch (IOException e) {
             evento("ERRO replicação " + chunk.id() + " " + e.getMessage());
             if (tentativa < Wire.MAX_RONDAS) {
@@ -134,8 +206,14 @@ final class EscritaReplicada implements AutoCloseable {
     }
 
     private void ronda(Escrita escrita) {
-        int copias = catalogo.copias(escrita.chunkId).size();
-        int objetivo = Wire.R - copias;
+        EntradaCatalogo entrada = catalogo.entrada(escrita.chunkId);
+        int copias = rede.copiasAtivas(entrada);
+        int objetivo = Wire.r() - copias;
+        if (objetivo <= 0) {
+            escritas.remove(escrita.chunkId);
+            return;
+        }
+        escrita.tentadas.addAll(entrada.replicas());
         escrita.ronda++;
         evento("RONDA " + escrita.chunkId + " " + escrita.ronda);
         List<String> escolhidas = registry.reserveAndChoose(escrita.chunkId, escrita.tamanho,
@@ -147,6 +225,9 @@ final class EscritaReplicada implements AutoCloseable {
                 escrita.pendentes.add(id);
                 envios++;
                 evento("STORE " + escrita.chunkId + " -> " + id);
+                if (escrita.origem != null) {
+                    evento("REPARACAO;" + escrita.chunkId + ";" + escrita.origem + ";" + id);
+                }
             } else {
                 registry.libertar(id, escrita.tamanho);
             }
@@ -160,7 +241,7 @@ final class EscritaReplicada implements AutoCloseable {
     private void expirar(Escrita escrita) {
         escrita.pendentes.forEach(id -> registry.libertar(id, escrita.tamanho));
         escrita.pendentes.clear();
-        int copias = catalogo.copias(escrita.chunkId).size();
+        int copias = rede.copiasAtivas(catalogo.entrada(escrita.chunkId));
         if (escrita.ronda < Wire.MAX_RONDAS) {
             ronda(escrita);
         } else {
@@ -177,36 +258,13 @@ final class EscritaReplicada implements AutoCloseable {
         String[] campos = pub.mensagem().split(";", -1);
         try {
             switch (campos[0]) {
-                case "HB" -> {
-                    exigirOrigem(campos, 4, id);
-                    // O tempo de espera na fila não prolonga a validade do heartbeat.
-                    registry.onHeartbeat(id, Long.parseLong(campos[2]), Long.parseLong(campos[3]), pub.recebidaEm());
-                }
-                case "INVENTARIO" -> {
-                    exigirOrigem(campos, 3, id);
-                    int quantidade = 0;
-                    if (!campos[2].isEmpty()) {
-                        var chunks = new HashSet<String>();
-                        for (String chunk : campos[2].split(",", -1)) {
-                            if (!Wire.chunkIdValido(chunk) || !chunks.add(chunk)) {
-                                throw new IllegalArgumentException("Inventário inválido.");
-                            }
-                        }
-                        quantidade = chunks.size();
-                    }
-                    evento("INVENTARIO " + id + " " + quantidade);
-                }
+                case "HB", "INVENTARIO", "DATA", "MANIFESTO", "POSSE" ->
+                        rede.receber(id, campos, pub.mensagem(), pub.recebidaEm());
                 case "ACK" -> confirmar(id, campos);
                 default -> evento("ERRO mensagem desconhecida de " + id);
             }
-        } catch (IllegalArgumentException e) {
-            evento("ERRO mensagem inválida de " + id);
-        }
-    }
-
-    private static void exigirOrigem(String[] campos, int tamanho, String id) {
-        if (campos.length != tamanho || !campos[1].equals(id)) {
-            throw new IllegalArgumentException("Identidade ou formato inválido.");
+        } catch (IOException | IllegalArgumentException e) {
+            evento("ERRO mensagem inválida de " + id + " " + e.getMessage());
         }
     }
 
@@ -238,10 +296,11 @@ final class EscritaReplicada implements AutoCloseable {
             if (anterior < Wire.acksNecessarios() && entrada.estado() == EntradaCatalogo.Estado.DURAVEL) {
                 evento("DURAVEL " + chunkId);
             }
-            if (entrada.subreplicado()) {
-                subreplicado(escrita, entrada.replicas().size());
+            if (rede.copiasAtivas(entrada) < Wire.r()) {
+                subreplicado(escrita, rede.copiasAtivas(entrada));
             } else {
                 escrita.timeout.cancel(false);
+                escrita.pendentes.forEach(pendente -> registry.libertar(pendente, escrita.tamanho));
                 escritas.remove(chunkId);
             }
         } catch (IOException e) {
@@ -254,14 +313,14 @@ final class EscritaReplicada implements AutoCloseable {
     }
 
     private void subreplicado(Escrita escrita, int copias) {
-        evento("SUBREPLICADO " + escrita.chunkId + " " + copias + "/" + Wire.R);
+        evento("SUBREPLICADO " + escrita.chunkId + " " + copias + "/" + Wire.r());
     }
 
     private static long agora() {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 
-    private void evento(String mensagem) {
+    void evento(String mensagem) {
         try {
             ArquivosAtomicos.evento(eventos, mensagem);
         } catch (IOException e) {
@@ -271,6 +330,20 @@ final class EscritaReplicada implements AutoCloseable {
 
     @Override
     public void close() {
+        if (reconciler != null) {
+            reconciler.close();
+        }
+        try {
+            naFila(() -> {
+                rede.fecharPedidos();
+                return null;
+            }).get(1, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException
+                 | java.util.concurrent.RejectedExecutionException e) {
+            evento("ERRO;ENCERRAMENTO;PEDIDOS");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         try {
             hub.stop(1000);
         } catch (InterruptedException e) {

@@ -34,9 +34,11 @@ public final class ChunkCrypto {
         byte[] salt = new byte[SALT_BYTES];
         byte[] nonce = new byte[NONCE_BYTES];
         random.nextBytes(salt);
-        random.nextBytes(nonce);
+        if (!Wire.falha(6)) {
+            random.nextBytes(nonce);
+        }
         byte[] cifrado = cifra(Cipher.ENCRYPT_MODE, VERSION, salt, nonce).doFinal(dados);
-        return new Sealed(hash(cifrado), VERSION, salt, nonce, cifrado);
+        return new Sealed(hash(Wire.falha(2) ? dados : cifrado), VERSION, salt, nonce, cifrado);
     }
 
     public byte[] open(Sealed sealed) throws GeneralSecurityException {

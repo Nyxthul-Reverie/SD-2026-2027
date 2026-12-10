@@ -30,11 +30,13 @@ public class LeaderBot extends ListenerAdapter {
     private final ArquivoLocal arquivo;
     private final ScheduledExecutorService tarefas;
     private final EscritaReplicada replicacao;
+    private final Recovery recovery;
 
     LeaderBot(ArquivoLocal arquivo, ScheduledExecutorService tarefas, EscritaReplicada replicacao) {
         this.arquivo = arquivo;
         this.tarefas = tarefas;
         this.replicacao = replicacao;
+        this.recovery = new Recovery(replicacao);
     }
 
     public static void main(String[] args) throws InterruptedException, IOException, GeneralSecurityException {
@@ -55,7 +57,13 @@ public class LeaderBot extends ListenerAdapter {
             Path dados = Path.of(System.getProperty("tpf.dados", "dados-lider"));
             replicacao = new EscritaReplicada(dados, new InetSocketAddress(Wire.PORTO));
             replicacao.iniciar();
+            var recovery = new Recovery(replicacao);
+            if (replicacao.precisaRecuperar) {
+                recovery.recuperarTudo();
+            }
             ArquivoLocal arquivo = new ArquivoLocal(dados, tarefas, replicacao::selado);
+            replicacao.catalogo().gravarAtomico();
+            replicacao.iniciarManutencao(recovery);
             LeaderBot bot = new LeaderBot(arquivo, tarefas, replicacao);
             jda = JDABuilder.createDefault(token).enableIntents(GatewayIntent.MESSAGE_CONTENT)
                     .addEventListeners(bot).build();
@@ -198,12 +206,14 @@ public class LeaderBot extends ListenerAdapter {
 
         long r = option.getAsLong();
 
-        if(r <= 0){
-            event.reply("Argumento inválido: `r` tem que ser maior que 0.").setEphemeral(true).queue();
+        if(r < Wire.W_MIN || r > Integer.MAX_VALUE){
+            event.reply("R tem de estar entre " + Wire.W_MIN + " e " + Integer.MAX_VALUE + ".")
+                    .setEphemeral(true).queue();
             return;
         }
-
-        event.reply("`/config` recebido: r=" + r + " - ainda não implementado.").queue();
+        event.deferReply(true).queue(hook -> replicacao.configurar((int) r).whenComplete((novo, erro) ->
+                hook.editOriginal(erro == null ? "R atualizado para " + novo + "."
+                        : "Não foi possível alterar R.").queue()));
     }
 
     private void handleRecuperar(SlashCommandInteractionEvent event){
@@ -218,8 +228,8 @@ public class LeaderBot extends ListenerAdapter {
         long de = optionDe.getAsLong();
         long ate = optionAte.getAsLong();
 
-        if(de < 0 || ate < 0){
-            event.reply("Argumentos inválidos: `de` e `ate` não podem ser negativos.").setEphemeral(true).queue();
+        if(de < 1 || ate < 1){
+            event.reply("Argumentos inválidos: `de` e `ate` têm de ser positivos.").setEphemeral(true).queue();
             return;
         }
 
@@ -228,7 +238,40 @@ public class LeaderBot extends ListenerAdapter {
             return;
         }
 
-        event.reply("`/recuperar` recebido: de=" + de + ", ate=" + ate + " - ainda não implementado.").queue();
+        event.deferReply(true).queue(hook ->
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return recovery.recuperar(de, ate);
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                }).whenComplete((resultado, erro) -> {
+                    if (erro != null) {
+                        hook.editOriginal("Não foi possível recuperar o intervalo.").queue();
+                        return;
+                    }
+                    String resumo = "Registos: " + resultado.registos().size() + " · Réplicas: "
+                            + String.join(", ", resultado.replicas()) + " · Em falta: "
+                            + resultado.intervalosEmFalta().size() + " intervalo(s)"
+                            + " · Falhas de integridade: " + resultado.integridade().size();
+                    var corpo = new StringBuilder(resumo).append('\n');
+                    if (!resultado.intervalosEmFalta().isEmpty()) {
+                        corpo.append("LSN em falta: ").append(String.join(", ", resultado.intervalosEmFalta())).append('\n');
+                    }
+                    for (String falha : resultado.integridade()) {
+                        corpo.append("Integridade: ").append(falha).append('\n');
+                    }
+                    for (Registo registo : resultado.registos()) {
+                        corpo.append(registo.lsn()).append(" | ").append(registo.texto()).append('\n');
+                    }
+                    if (corpo.length() <= 2_000) {
+                        hook.editOriginal(corpo.toString()).setAllowedMentions(List.of()).queue();
+                    } else {
+                        var anexo = net.dv8tion.jda.api.utils.FileUpload.fromData(
+                                corpo.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8), "recuperacao.txt");
+                        hook.editOriginal(resumo).setFiles(anexo).queue();
+                    }
+                }));
     }
 
     private void handleReplicaRemover(SlashCommandInteractionEvent event){

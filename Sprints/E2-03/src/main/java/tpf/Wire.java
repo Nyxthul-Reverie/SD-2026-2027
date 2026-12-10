@@ -16,6 +16,13 @@ public final class Wire {
     public static final int MORTA_MS = positive("tpf.mortaMs", 10_000);
     public static final int TOKEN_VALIDADE_MS = positive("tpf.tokenValidadeMs", 600_000);
     public static final int R = positive("tpf.r", 3);
+    public static final int RECONCILIACAO_MS = positive("tpf.reconciliacao", 5_000);
+    public static final int MANIFESTO_MS = positive("tpf.manifesto", 5_000);
+    public static final int ESPERA_MANIFESTO_MS = positive("tpf.esperaManifesto", 10_000);
+    public static final int REPARACOES_POR_RONDA = positive("tpf.reparacoes", 20);
+    public static final int DESAFIOS_POR_CHUNK = 8;
+    public static final int DESAFIO_BYTES = 1_024;
+    private static volatile int rAtual = R;
     public static final int W_MIN = positive("tpf.wMin", 2);
     public static final int ACK_TIMEOUT_MS = positive("tpf.ackTimeoutMs", 4_000);
     public static final int MAX_RONDAS = positive("tpf.maxRondas", 3);
@@ -37,7 +44,65 @@ public final class Wire {
     }
 
     public static int acksNecessarios() {
-        return Math.max(W_MIN, R / 2 + 1);
+        return Math.max(W_MIN, r() / 2 + 1);
+    }
+
+    enum Tipo {
+        FETCH("FETCH", 3), DATA("DATA", 8), DELETE("DELETE", 2),
+        MANIFESTO("MANIFESTO", 7), PEDIR_MANIFESTO("MANIFESTO?", 2),
+        PEDIR_INVENTARIO("INVENTARIO?", 2), INVENTARIO("INVENTARIO", 5),
+        PEDIR_POSSE("POSSE?", 6), POSSE("POSSE", 4);
+
+        private final String nome;
+        private final int total;
+
+        Tipo(String nome, int total) {
+            this.nome = nome;
+            this.total = total;
+        }
+
+        String encode(String... campos) {
+            if (campos.length != total - 1) {
+                throw new IllegalArgumentException("Número de campos inválido em " + nome);
+            }
+            return nome + ";" + String.join(";", campos);
+        }
+
+        String[] decode(String texto) {
+            String[] campos = texto.split(";", -1);
+            if (campos.length != total || !nome.equals(campos[0])) {
+                throw new IllegalArgumentException("Mensagem " + nome + " inválida.");
+            }
+            return campos;
+        }
+    }
+
+    static int r() {
+        return rAtual;
+    }
+
+    static void configurarR(int valor) {
+        if (valor < W_MIN) {
+            throw new IllegalArgumentException("R tem de ser pelo menos " + W_MIN + ".");
+        }
+        rAtual = valor;
+    }
+
+    static boolean falha(int numero) {
+        return Boolean.getBoolean("tpf.falha" + numero);
+    }
+
+    static String base64(byte[] bytes) {
+        return java.util.Base64.getEncoder().encodeToString(bytes);
+    }
+
+    static byte[] deBase64(String texto) {
+        return java.util.Base64.getDecoder().decode(texto);
+    }
+
+    static String hashPosse(byte[] nonce, byte[] bytes) {
+        return hash(java.nio.ByteBuffer.allocate(nonce.length + bytes.length)
+                .put(nonce).put(bytes).array());
     }
 
     static boolean idValido(String id) {

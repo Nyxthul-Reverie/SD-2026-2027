@@ -45,6 +45,8 @@ public final class PubSubHub extends WebSocketServer {
     record Publicacao(String id, String mensagem, PublicKey chave, long recebidaEm) {
     }
 
+    private final Map<WebSocket, Long> pings = new HashMap<>();
+    private final Map<String, Long> rtt = new HashMap<>();
     private final Map<WebSocket, Sessao> sessoes = new HashMap<>();
     private final Map<String, WebSocket> autenticadas = new HashMap<>();
     private final Map<String, Set<WebSocket>> subscricoes = new HashMap<>();
@@ -303,10 +305,46 @@ public final class PubSubHub extends WebSocketServer {
         limpar(ligacao);
     }
 
+    synchronized void medirRtt(String id) {
+        WebSocket ligacao = autenticadas.get(id);
+        if (ligacao == null || !ligacao.isOpen()) {
+            return;
+        }
+        long inicio = System.nanoTime();
+        var ping = new org.java_websocket.framing.PingFrame();
+        ping.setPayload(ByteBuffer.allocate(Long.BYTES).putLong(inicio).flip());
+        pings.put(ligacao, inicio);
+        try {
+            ligacao.sendFrame(ping);
+        } catch (WebsocketNotConnectedException e) {
+            limpar(ligacao);
+        }
+    }
+
+    @Override
+    public synchronized void onWebsocketPong(WebSocket ligacao,
+            org.java_websocket.framing.Framedata pong) {
+        Long inicio = pings.get(ligacao);
+        Sessao sessao = sessoes.get(ligacao);
+        ByteBuffer bytes = pong.getPayloadData().asReadOnlyBuffer();
+        if (inicio != null && sessao != null && autenticadas.get(sessao.id) == ligacao
+                && bytes.remaining() == Long.BYTES && bytes.getLong() == inicio) {
+            pings.remove(ligacao);
+            rtt.put(sessao.id, System.nanoTime() - inicio);
+        }
+    }
+
+    synchronized long rtt(String id) {
+        return rtt.getOrDefault(id, Long.MAX_VALUE);
+    }
+
     private void limpar(WebSocket ligacao) {
+        pings.remove(ligacao);
         Sessao sessao = sessoes.remove(ligacao);
         if (sessao != null && sessao.id != null) {
-            autenticadas.remove(sessao.id, ligacao);
+            if (autenticadas.remove(sessao.id, ligacao)) {
+                rtt.remove(sessao.id);
+            }
         }
         subscricoes.values().removeIf(ligacoes -> {
             ligacoes.remove(ligacao);

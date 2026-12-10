@@ -79,19 +79,35 @@ public final class Catalog {
     }
 
     private void gravarAtomico(Map<String, EntradaCatalogo> propostas) throws IOException {
+        ArquivosAtomicos.publicar(ficheiro, serializar(propostas.values()));
+    }
+
+    public synchronized byte[] paraManifesto() {
+        return serializar(entradas.values());
+    }
+
+    private static byte[] serializar(java.util.Collection<EntradaCatalogo> propostas) {
         var texto = new StringBuilder();
-        for (EntradaCatalogo e : propostas.values()) {
+        for (EntradaCatalogo e : propostas) {
             texto.append(e.chunkId()).append(';').append(e.lsnDe()).append(';').append(e.lsnAte())
                     .append(';').append(e.tamanho()).append(';').append(String.join(",", e.replicas()))
                     .append(';').append(e.estado()).append('\n');
         }
-        ArquivosAtomicos.publicar(ficheiro, texto.toString().getBytes(StandardCharsets.UTF_8));
+        return texto.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private void carregar() throws IOException {
-        boolean recalculado = false;
+        byte[] bytes = Files.readAllBytes(ficheiro);
+        deManifesto(bytes).forEach(e -> entradas.put(e.chunkId(), comCopias(e, e.replicas())));
+        if (!java.util.Arrays.equals(bytes, paraManifesto())) {
+            gravarAtomico();
+        }
+    }
+
+    public static List<EntradaCatalogo> deManifesto(byte[] bytes) throws IOException {
+        var entradas = new LinkedHashMap<String, EntradaCatalogo>();
         try {
-            for (String linha : Files.readAllLines(ficheiro, StandardCharsets.UTF_8)) {
+            for (String linha : new String(bytes, StandardCharsets.UTF_8).lines().toList()) {
                 String[] campos = linha.split(";", -1);
                 if (campos.length != 6 || !Wire.chunkIdValido(campos[0])) {
                     throw new IllegalArgumentException("Linha inválida.");
@@ -105,19 +121,43 @@ public final class Catalog {
                     }
                 }
                 var e = new EntradaCatalogo(campos[0], Long.parseLong(campos[1]),
-                        Long.parseLong(campos[2]), Long.parseLong(campos[3]), ids, estado(ids.size()));
+                        Long.parseLong(campos[2]), Long.parseLong(campos[3]), ids, EntradaCatalogo.Estado.valueOf(campos[5]));
                 if (e.lsnDe() <= 0 || e.lsnAte() < e.lsnDe() || e.tamanho() <= 0
                         || entradas.putIfAbsent(e.chunkId(), e) != null) {
                     throw new IllegalArgumentException("Metadados inválidos ou repetidos.");
                 }
-                recalculado |= EntradaCatalogo.Estado.valueOf(campos[5]) != e.estado();
             }
         } catch (IllegalArgumentException e) {
             throw new IOException("catalogo.txt inválido.", e);
         }
-        if (recalculado) {
-            gravarAtomico();
+        return List.copyOf(entradas.values());
+    }
+
+    synchronized EntradaCatalogo entrada(String id) {
+        return entradas.get(id);
+    }
+
+    synchronized void retirar(String chunk, String replica) throws IOException {
+        EntradaCatalogo e = entradas.get(chunk);
+        if (e == null || !e.replicas().contains(replica)) {
+            return;
         }
+        var copias = new LinkedHashSet<>(e.replicas());
+        copias.remove(replica);
+        substituir(comCopias(e, copias));
+    }
+
+    synchronized void substituirTudo(List<EntradaCatalogo> novas) throws IOException {
+        var propostas = new LinkedHashMap<String, EntradaCatalogo>();
+        novas.forEach(e -> propostas.put(e.chunkId(), comCopias(e, e.replicas())));
+        gravarAtomico(propostas);
+        entradas.clear();
+        entradas.putAll(propostas);
+    }
+
+    static EntradaCatalogo comCopias(EntradaCatalogo e, Set<String> copias) {
+        return new EntradaCatalogo(e.chunkId(), e.lsnDe(), e.lsnAte(),
+                e.tamanho(), copias, estado(copias.size()));
     }
 
     private static EntradaCatalogo.Estado estado(int copias) {

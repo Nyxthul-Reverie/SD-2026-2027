@@ -61,10 +61,12 @@ public final class ReplicaRegistry {
         }
         List<Placement.Candidato> candidatos = replicas.entrySet().stream()
                 .filter(e -> e.getValue().monitor.estado() != HeartbeatMonitor.Estado.MORTA)
-                .map(e -> new Placement.Candidato(e.getKey(), e.getValue().livre()))
+                .map(e -> new Placement.Candidato(e.getKey(), Wire.falha(1) ? e.getValue().quota - e.getValue().usados : e.getValue().livre()))
                 .toList();
         List<String> escolhidas = Placement.choose(chunkId, tamanho, count, candidatos, exclude);
-        escolhidas.forEach(id -> replicas.get(id).reservados += tamanho);
+        if (!Wire.falha(1)) {
+            escolhidas.forEach(id -> replicas.get(id).reservados += tamanho);
+        }
         return escolhidas;
     }
 

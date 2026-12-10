@@ -81,6 +81,7 @@ public final class ReplicaService implements AutoCloseable {
                 throw new IOException("Já existe um processo a usar os dados de " + id);
             }
             chaves = carregarChaves();
+            evento("QUOTA-LIMITE;" + quota);
             try (var ficheiros = Files.list(pasta)) {
                 for (Path bin : ficheiros.filter(ReplicaService::eBin).toList()) {
                     usados = Math.addExact(usados, Files.size(bin));
@@ -152,7 +153,9 @@ public final class ReplicaService implements AutoCloseable {
     }
 
     private static boolean eBin(Path p) {
-        return Files.isRegularFile(p) && p.getFileName().toString().endsWith(".bin");
+        String nome = p.getFileName().toString();
+        return Files.isRegularFile(p) && nome.endsWith(".bin")
+                && Wire.chunkIdValido(nome.substring(0, nome.length() - 4));
     }
 
     private List<String> inventario() throws IOException {
@@ -234,13 +237,13 @@ public final class ReplicaService implements AutoCloseable {
                     if (!provaEnviada) {
                         responderDesafio(texto);
                     } else {
-                        store(texto);
+                        receberComando(texto);
                     }
                 } catch (IOException | GeneralSecurityException | IllegalArgumentException e) {
                     if (!provaEnviada) {
                         falhar("desafio ou estabelecimento inválido");
                     } else {
-                        evento("ERRO STORE " + e.getClass().getSimpleName());
+                        evento("ERRO " + (texto.startsWith("STORE;") ? "STORE" : "COMANDO") + " " + e.getClass().getSimpleName());
                     }
                 } catch (RuntimeException e) {
                     falhar("WebSocket " + e.getClass().getSimpleName());
@@ -263,7 +266,7 @@ public final class ReplicaService implements AutoCloseable {
             enviar("PROVA;" + id + ";" + Base64.getEncoder().encodeToString(assinatura.sign()));
             enviar("SUB;" + Wire.topicoReplica(id));
             enviar("SUB;" + Wire.TOPICO_CONTROLO);
-            publicar("INVENTARIO;" + id + ";" + chunks);
+            publicar(Wire.Tipo.INVENTARIO.encode(id, "ligacao", Integer.toString(chunks.isEmpty() ? 0 : chunks.split(",").length), chunks));
             heartbeat();
             // O pong marca que o hub processou as mensagens anteriores, sem um comando extra.
             aguardar(socket.sendPing(ByteBuffer.allocate(Integer.BYTES).putInt(MARCA_PING).flip()));
@@ -291,13 +294,121 @@ public final class ReplicaService implements AutoCloseable {
             }
             try {
                 heartbeat();
-            } catch (RuntimeException e) {
+            } catch (IOException | RuntimeException e) {
                 falhar("envio de HB");
             }
         }
 
-        private void heartbeat() {
-            publicar("HB;" + id + ";" + usados + ";" + quota);
+        private void heartbeat() throws IOException {
+            usados = 0;
+            try (var ficheiros = Files.list(pasta)) {
+                for (Path bin : ficheiros.filter(ReplicaService::eBin).toList()) {
+                    usados = Math.addExact(usados, Files.size(bin));
+                }
+            }
+            String manifesto = manifestoGuardado();
+            publicar("HB;" + id + ";" + usados + ";" + quota + ";"
+                    + (manifesto.isEmpty() ? 0 : versaoManifesto(manifesto)));
+        }
+
+        private String manifestoGuardado() throws IOException {
+            Path ficheiro = pasta.resolve("manifesto.bin");
+            return Files.isRegularFile(ficheiro) ? Files.readString(ficheiro).strip() : "";
+        }
+
+        private long versaoManifesto(String mensagem) {
+            String[] campos = Wire.Tipo.MANIFESTO.decode(mensagem);
+            if (!Wire.chunkIdValido(campos[2])) {
+                throw new IllegalArgumentException("Manifesto inválido.");
+            }
+            long versao = Long.parseLong(campos[1]);
+            if (versao <= 0) {
+                throw new IllegalArgumentException("Versão inválida.");
+            }
+            return versao;
+        }
+
+        private void receberComando(String texto) throws IOException {
+            String tipo = texto.split(";", 2)[0];
+            switch (tipo) {
+                case "STORE" -> store(texto);
+                case "FETCH" -> {
+                    String[] c = Wire.Tipo.FETCH.decode(texto);
+                    Path bin = caminhoChunk(c[2], ".bin");
+                    Path hdr = caminhoChunk(c[2], ".hdr");
+                    if (Files.isRegularFile(bin) && Files.isRegularFile(hdr)) {
+                        String[] header = Files.readString(hdr).strip().split(";", -1);
+                        if (header.length != 3) {
+                            header = new String[] { "", "", "" };
+                        }
+                        publicar(Wire.Tipo.DATA.encode(id, c[1], c[2], header[0], header[1],
+                                header[2], Wire.base64(Files.readAllBytes(bin))));
+                    }
+                }
+                case "DELETE" -> {
+                    String[] c = Wire.Tipo.DELETE.decode(texto);
+                    Path bin = caminhoChunk(c[1], ".bin");
+                    if (Files.isRegularFile(bin)) {
+                        long antes = Files.size(bin);
+                        Files.delete(bin);
+                        usados = Math.max(0, usados - antes);
+                    }
+                    Files.deleteIfExists(caminhoChunk(c[1], ".hdr"));
+                    evento("REMOVIDO;" + c[1]);
+                }
+                case "MANIFESTO" -> {
+                    long nova = versaoManifesto(texto);
+                    String antigo = manifestoGuardado();
+                    if (antigo.isEmpty() || nova > versaoManifesto(antigo)) {
+                        ArquivosAtomicos.publicar(pasta.resolve("manifesto.bin"),
+                                texto.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        evento("MANIFESTO " + nova);
+                    }
+                }
+                case "MANIFESTO?" -> {
+                    Wire.Tipo.PEDIR_MANIFESTO.decode(texto);
+                    String manifesto = manifestoGuardado();
+                    if (!manifesto.isEmpty()) {
+                        publicar(manifesto);
+                    }
+                }
+                case "INVENTARIO?" -> {
+                    String[] c = Wire.Tipo.PEDIR_INVENTARIO.decode(texto);
+                    List<String> chunks = inventario();
+                    publicar(Wire.Tipo.INVENTARIO.encode(id, c[1], Integer.toString(chunks.size()),
+                            String.join(",", chunks)));
+                }
+                case "POSSE?" -> {
+                    String[] c = Wire.Tipo.PEDIR_POSSE.decode(texto);
+                    int inicio = Integer.parseInt(c[3]);
+                    int comprimento = Integer.parseInt(c[4]);
+                    byte[] nonce = Wire.deBase64(c[5]);
+                    if (inicio < 0 || comprimento != Wire.DESAFIO_BYTES || nonce.length != 32) {
+                        throw new IllegalArgumentException("Intervalo ou nonce inválido.");
+                    }
+                    try (var canal = FileChannel.open(caminhoChunk(c[2], ".bin"), StandardOpenOption.READ)) {
+                        if ((long) inicio + comprimento > canal.size()) {
+                            return;
+                        }
+                        ByteBuffer bytes = ByteBuffer.allocate(comprimento);
+                        canal.position(inicio);
+                        while (bytes.hasRemaining()) {
+                            if (canal.read(bytes) < 0) {
+                                return;
+                            }
+                        }
+                        publicar(Wire.Tipo.POSSE.encode(id, c[1], Wire.hashPosse(nonce, bytes.array())));
+                    }
+                }
+                default -> throw new IllegalArgumentException("Comando desconhecido.");
+            }
+        }
+
+        private Path caminhoChunk(String chunk, String extensao) {
+            if (!Wire.chunkIdValido(chunk)) {
+                throw new IllegalArgumentException("Chunk inválido.");
+            }
+            return pasta.resolve(chunk + extensao);
         }
 
         private void store(String texto) throws IOException {
@@ -311,7 +422,8 @@ public final class ReplicaService implements AutoCloseable {
             boolean guardado = Files.isRegularFile(bin);
             var base64 = Base64.getDecoder();
             byte[] bytes = base64.decode(campos[3]);
-            if (!guardado && bytes.length > quota - usados) {
+            long antes = guardado ? Files.size(bin) : 0;
+            if (bytes.length - antes > quota - usados) {
                 evento("QUOTA " + chunk);
                 return;
             }
@@ -320,24 +432,30 @@ public final class ReplicaService implements AutoCloseable {
                 throw new IllegalArgumentException("SHA-256 incorreto no STORE.");
             }
             byte[] cabecalho = base64.decode(campos[2]);
-            if (guardado && !Wire.hash(Files.readAllBytes(bin)).equals(chunk)) {
-                throw new IOException("O chunk local está corrompido.");
+            String ack = "ACK;" + id + ";" + chunk + ";" + hash;
+            if (Wire.falha(3)) {
+                publicar(ack);
+                evento("ACK-ANTES-DO-STORE " + chunk);
+                try {
+                    Thread.sleep(Wire.ACK_TIMEOUT_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
-            if (guardado && Files.isRegularFile(hdr)) {
-                // Um reenvio só é idempotente quando corresponde à cópia que já existe.
-                if (!Arrays.equals(cabecalho, Files.readAllBytes(hdr))) {
-                    throw new IOException("Cabeçalho diferente da cópia local.");
-                }
-            } else {
+            boolean copiaCorreta = guardado && Wire.hash(Files.readAllBytes(bin)).equals(chunk);
+            if (copiaCorreta && Files.isRegularFile(hdr) && !Arrays.equals(cabecalho, Files.readAllBytes(hdr))) {
+                throw new IOException("Cabeçalho diferente da cópia local.");
+            }
+            if (!copiaCorreta || !Files.isRegularFile(hdr)) {
                 ArquivosAtomicos.publicar(hdr, cabecalho);
-                if (!guardado) {
-                    // O .bin é publicado por último e só depois se confirma a escrita.
-                    ArquivosAtomicos.publicar(bin, bytes);
-                    usados += bytes.length;
-                }
+                ArquivosAtomicos.publicar(bin, bytes);
+                usados += bytes.length - antes;
                 evento("STORE " + chunk);
             }
-            publicar("ACK;" + id + ";" + chunk + ";" + hash);
+            if (!Wire.falha(3)) {
+                publicar(ack);
+            }
         }
 
         private void publicar(String texto) {
